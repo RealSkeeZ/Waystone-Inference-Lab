@@ -1,0 +1,5 @@
+run_id,context_capacity,prompt_tokens,kv_type,prefill_tps,reported_ttft_s,decode_tps,min_free_ram_gib,min_free_vram_mib,peak_gpu_c,needle_and_trap
+C1_ctx16k_f16_mtp1,16384,11892,f16,993.4,12.0,95.91,12.32,1185,,PASS
+C2_ctx32k_f16,32768,25552,f16,1023.5,25.0,92.92,11.76,1207,63.9,PASS
+C3_ctx32k_q8kv,32768,25552,q8_0,1047.4,24.4,85.70,12.13,1189,58.5,PASS
+C4_ctx64k_q8kv,65536,49008,q8_0,1029.7,47.6,74.26,11.39,1289,60.3,PASS
