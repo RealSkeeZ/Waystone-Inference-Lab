@@ -1,0 +1,10 @@
+run_id,startup_s,turn1_prefill_tps,turn1_decode_tps,turn2_decode_tps,min_free_ram_gib,min_free_vram_mib,peak_gpu_c
+L0_stock_verbose,6.84,143.7,59.13,58.01,7.22,1973,63.8
+L1_load_mode_none,8.96,325.0,58.53,58.58,13.95,1973,63.0
+L2_moe_cache_1024,14.11,121.9,79.16,80.30,13.07,1971,56.3
+L3_mtp_spec,8.88,111.2,46.55,47.47,13.71,1695,62.6
+L4_moecache_fit1024,8.84,327.2,82.76,81.57,14.17,947,57.0
+L5_moecache_mtp1_fit1024,7.55,113.3,94.10,95.27,13.44,677,55.6
+L6_moecache_mtp1_fit1536,17.44,109.7,89.09,91.92,13.00,1195,57.6
+L7_moecache_2048_mtp1_fit1536,22.20,107.5,97.43,97.93,12.14,1229,58.1
+L8_moecache_3072_mtp1_fit1536,21.69,105.3,98.43,97.75,11.16,1187,58.3
