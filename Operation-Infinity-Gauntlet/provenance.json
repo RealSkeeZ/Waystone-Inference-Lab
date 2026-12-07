@@ -1,0 +1,30 @@
+{
+  "runtime": "llama.cpp b12977 CUDA 12.4 Windows x64",
+  "model_revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+  "files": [
+    {
+      "url": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/59927ab1c064e8e822557d052bc92023ec7e26c3/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      "local_name": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      "bytes": 15537914144,
+      "sha256": "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"
+    },
+    {
+      "url": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/59927ab1c064e8e822557d052bc92023ec7e26c3/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+      "local_name": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
+      "bytes": 21760487616,
+      "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+    },
+    {
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12977/llama-b12977-bin-win-cuda-12.4-x64.zip",
+      "local_name": "llama-b12977-bin-win-cuda-12.4-x64.zip",
+      "bytes": 375547503,
+      "sha256": "0a95aeee1a1289fb88b982f40885d9a404a5d924d127c8f8b75e6242a24a9591"
+    },
+    {
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12977/cudart-llama-bin-win-cuda-12.4-x64.zip",
+      "local_name": "cudart-llama-bin-win-cuda-12.4-x64.zip",
+      "bytes": 391443627,
+      "sha256": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6"
+    }
+  ]
+}
