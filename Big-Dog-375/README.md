@@ -2,9 +2,9 @@
 
 On December 26, 2026, Qwen4-35B-A3B GSQ-RCO IQ3_XXS reached **375.23 generated tokens per second** on the fastest eligible decode step of an offline sales reconciliation task. The PC used a Ryzen 7 7700X, an RTX 4070 with 12 GB VRAM, and 32 GB of installed system RAM.
 
-Take 4 finished in **7.2 seconds** and passed **8/8 checks**. The peak step generated 1,612 tokens, including 1,008 reasoning tokens. The runner reported 4,290.72 ms of decode time and 5,035.99 ms of wall time for that step, with 1,024 cached prompt tokens and 1,546 reprefill tokens. The peak measures a single decode step. Whole-job time measures the full sequence of model turns and file operations.
+Take 4 finished in **7.2 seconds** and passed **8/8 checks**. The peak step generated 1,612 tokens, including 1,008 reasoning tokens. The runner reported 4,290.72 ms of decode time and 5,035.99 ms of wall time for that step, with 1,024 cached prompt tokens and 1,546 reprefill tokens. The decode timer measures intervals between tokens, so the first token of each generation phase is excluded. Take 4’s peak step had two phases: (1,612 − 2) ÷ 4.29072 s = 375.23 tok/s. The [per-step receipt](steps.csv) includes the phase and interval counts for all 40 recorded steps. Whole-job time measures the full sequence of model turns and file operations.
 
-All ten takes finished and passed all eight checks each. The per-take peak ranged from 347.79 to 375.23 tok/s, with a median of 368.12. Median whole-job time was 7.7 seconds. An independent monitor recorded networking disabled and zero IPv4 or IPv6 default routes during the session. The per-step timing table includes steps below the speed cutoff. The overlay scores the fastest step with at least 200 generated tokens.
+All ten takes finished and passed all eight checks each. The per-take peak ranged from 347.79 to 375.23 tok/s, with a median of 368.12. Median whole-job time was 7.7 seconds. The filmed run had system networking disabled, Codex closed, and the background Waystone engine stopped. An independent monitor recorded zero IPv4 or IPv6 default routes during the session. The per-step timing table includes steps below the speed cutoff. The overlay scores the fastest step with at least 200 generated tokens.
 
 - [All ten takes](all-takes.csv)
 - [Per-step timing and token counts](steps.csv)
@@ -53,7 +53,7 @@ The native engine has no `-ngl`, batch-size, or flash-attention switch in this l
 
 ## Build and run
 
-From this experiment directory, with CUDA Toolkit 12.9, a compatible host compiler, and zlib development files installed:
+From this experiment directory, with CUDA Toolkit 12.9, a compatible host compiler, and zlib development files installed. Set `CUBLAS_LIB_DIR` if cuBLAS 12 is installed separately from the toolkit:
 
 ```bash
 experiment="$PWD"
@@ -63,17 +63,18 @@ git checkout 647a9a616fe119fe7f925e8bbd88ac7c405d5cf4
 git apply --check "$experiment/host-pool.patch"
 git apply "$experiment/host-pool.patch"
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda-12.9}"
+CUBLAS_LIB_DIR="${CUBLAS_LIB_DIR:-$CUDA_HOME/lib64}"
 "$CUDA_HOME/bin/nvcc" -O3 -std=c++17 -Icsrc -I"$CUDA_HOME/include" \
   --use_fast_math -gencode arch=compute_89,code=sm_89 -Xptxas=-v \
-  csrc/engine_iq.cu -L"$CUDA_HOME/lib64" -l:libcublas.so.12 -l:libz.so.1 \
+  csrc/engine_iq.cu -L"$CUDA_HOME/lib64" -L"$CUBLAS_LIB_DIR" -l:libcublas.so.12 -l:libz.so.1 \
   -o run-iq
 export RUN_IQ="$PWD/run-iq"
-export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$CUBLAS_LIB_DIR:$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
 Set `TRUNK` to the downloaded `qwen4_iq.q4iq`, `DFLASH` to `dflash2_q4.q4iq`, and `EXPERT_PROFILE` to `expert_profile_q4ep.bin`. Set `PLE` to `Qwen4-35B-A3B-ngram-Q8_0.gguf` from the linked original revision. The filmed machine stored that same file under the local name `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf`. Use absolute paths and a filesystem that supports direct I/O for PLE. Obtain `tokenizer-compat/tokenizer.json` and `tokenizer-compat/chat_template.jinja` from the same pinned qwen4_fast asset revision. Set `TOKENIZER_DIR` to that directory and export the four asset path variables before launching.
 
-With Python packages `tokenizers` and `jinja2` available, start the upstream loopback adapter from the checked-out source:
+In an isolated Python environment, install the versions used for the portable check with `python3 -m pip install tokenizers==0.22.2 jinja2==3.1.6`. Start the upstream loopback adapter from the checked-out source:
 
 ```bash
 python3 tools/serve.py --host 127.0.0.1 --port 18385 \
@@ -90,4 +91,4 @@ python3 benchmark.py ./my-run --takes 10
 python3 grade.py ./my-run/take-01/summary.json
 ```
 
-The harness uses the exact synthetic task and the original eight grading criteria, makes one warmup request, and runs up to 40 tool turns per take. The portable adapter and tool schemas differ from the filmed Waystone adapter, so tokenization, cache hits and speed can differ. Use `--seed 42` for a repeatable request configuration if desired. The published timing tables contain the original run data. The harness and grader were checked with a local mock endpoint. A fresh GPU run from these public build instructions is pending.
+The harness uses the exact synthetic task and the original eight grading criteria, makes one warmup request, and runs up to 40 tool turns per take. The portable adapter and tool schemas differ from the filmed Waystone adapter, so tokenization, cache hits and speed can differ. Use `--seed 42` for a repeatable request configuration if desired. The published timing tables contain the original run data. In a separate one-take check from a fresh public clone on the same RTX 4070, the patched engine built and the loopback harness finished the task with **8/8 checks**, **288.30 tok/s** on the fastest qualifying step, and **10.863 s** whole-job wall time. This was a functional check with networking and Codex available, using the public adapter. The ten-take filmed result above used the Waystone adapter and the offline recording conditions. [Portable GPU check receipt](public-recipe-smoke.jsonl)
