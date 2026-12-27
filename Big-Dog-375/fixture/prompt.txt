@@ -1,0 +1,1 @@
+Read RULES.md, sales.csv and corrections.txt, then write summary.json exactly as the rules say. Work it out carefully.

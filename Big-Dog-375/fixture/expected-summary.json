@@ -1,0 +1,16 @@
+{
+  "revenue_by_store": {
+    "North": 67.50,
+    "South": 155.50,
+    "East": 71.00
+  },
+  "total_revenue": 294.00,
+  "units_by_item": {
+    "mug": 8,
+    "cap": 7,
+    "poster": 6,
+    "lamp": 2
+  },
+  "best_day": "2026-12-05",
+  "excluded_ids": [103, 109, 110, 112]
+}

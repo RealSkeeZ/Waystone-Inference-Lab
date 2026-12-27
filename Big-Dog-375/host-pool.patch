@@ -1,0 +1,889 @@
+--- a/csrc/engine_iq.cu
++++ b/csrc/engine_iq.cu
+@@ -1,3 +1,4 @@
++// Modified for Waystone Big Dog on 2026-12-22. See host-pool.patch and LICENSE.
+ // qwen4_fast_iq: Multi-Arch C++17 + CUDA Engine for Qwen4-35B-A3B GSQ-RCO / GGUF
+ // Targets Ampere (sm_86 RTX 3090 24GB), Ada (sm_89 RTX 4070 12GB / 4090 24GB), and Blackwell (sm_120 RTX 5090 32GB).
+ //
+@@ -136,6 +137,7 @@
+ // mid-stream, so the decode loop can break at the next step instead of burning the remaining
+ // max_new tokens while the single engine lock is held (see tools/serve.py request_cancel()).
+ #if defined(SIGUSR1)
++struct BdInterrupted {};
+ static volatile std::sig_atomic_t g_q4_cancel_req = 0;
+ static void q4_on_cancel_signal(int) { g_q4_cancel_req = 1; }
+ static inline bool q4_cancel_pending() {
+@@ -206,7 +208,40 @@
+ 
+     bool has(const std::string& name) const { return map.find(name) != map.end(); }
+ 
++    // Direct I/O avoids evicting the rest of the workstation while
++    // loading large, one-pass tensors. Use plain reads for small matrices.
++    bool bd_read(uint64_t start,void* dst,size_t nbytes) {
++        constexpr size_t chunk = 1ull<<20;
++        if (nbytes < 4*chunk) return false;
++        int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_DIRECT);
++        if (fd<0) return false;
++        std::atomic<size_t> next {0};
++        std::atomic<bool> failed {false};
++        auto read_part = [&]() {
++            void* buf=nullptr;
++            if (posix_memalign(&buf,4096,chunk+8192)) {failed=true;return;}
++            while (!failed.load(std::memory_order_relaxed)) {
++                size_t pos=next.fetch_add(chunk,std::memory_order_relaxed);
++                if (pos>=nbytes) break;
++                size_t n=std::min(chunk,nbytes-pos);
++                size_t lead=(start+pos)%4096;
++                size_t bytes=(n+lead+4095)&~size_t(4095);
++                ssize_t got;
++                do {
++                    got=pread(fd,buf,bytes,(off_t)(start+pos-lead));
++                } while (got<0 && errno==EINTR);
++                if (got<(ssize_t)(n+lead)) {failed=true;break;}
++                memcpy(static_cast<uint8_t*>(dst)+pos,static_cast<uint8_t*>(buf)+lead,n);
++            }
++            free(buf);
++        };
++        std::thread a(read_part),b(read_part),c(read_part),d(read_part),e(read_part);
++        read_part();a.join();b.join();c.join();d.join();e.join();
++        ::close(fd);
++        return !failed.load();
++    }
+     void read_slice(uint64_t file_off, void* dst, size_t nbytes) {
++        if (bd_read(file_off,dst,nbytes)) return;
+         fseeko(fp, (int64_t)file_off, SEEK_SET);
+         size_t done = 0;
+         uint8_t* p = reinterpret_cast<uint8_t*>(dst);
+@@ -282,7 +317,10 @@
+ 
+ // (GGUF parsing/validation for the external PLE table moved to csrc/ple_table_iq.hpp)
+ 
+-static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t bytes) {
++#include <malloc.h>
++extern "C" unsigned long crc32_z(unsigned long, const unsigned char*, size_t);
++static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t bytes,
++                                                bool* registered = nullptr) {
+ #if defined(__linux__)
+     void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+     if (p != MAP_FAILED) {
+@@ -311,6 +349,7 @@
+         (void)chunk;
+         for (auto& th : ths) th.join();
+         if (cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
++            if (registered) *registered = true;
+             *out_host = reinterpret_cast<uint8_t*>(p);
+             return true;
+         }
+@@ -323,6 +362,21 @@
+ // ============================================================================
+ // Main Multi-Arch Qwen4 IQ Engine
+ // ============================================================================
++// Exchange a single resident GPU slot with its dedicated cold CPU slot.
++// Each aligned word has exactly one owner during this stream operation.
++// Padded storage on both devices is private to the matched capacity bucket.
++// The stream is synchronized below before any CPU worker can dereference it.
++__global__ static void bd_exchange_16(uint4* __restrict__ device,
++                                      uint4* __restrict__ mapped, size_t n) {
++    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < n) {
++        uint4 cold = mapped[i];
++        uint4 hot = device[i];
++        device[i] = cold;
++        mapped[i] = hot;
++    }
++}
++
+ struct Qwen4IQEngine {
+     cudaStream_t stream      = nullptr;
+     cudaStream_t stream_aux  = nullptr;
+@@ -335,6 +389,20 @@
+     cudaEvent_t  ev_stage_fork = nullptr;
+     cudaEvent_t  ev_stage_join = nullptr;
+     bool         adapt_dma_pending = false;
++    // Waystone Big Dog, 2026-12-22. Optional bounded CPU expert storage.
++    // The swap variant has one spare host allocation per slot capacity.
++    // These allocations may be parked ONLY at a synchronized request boundary.
++    // Do not discard addresses or attempt to reuse old CUDA pointers after a remap.
++    bool bd_emb_registered = false, bd_exp_registered = false, bd_parked = false;
++    size_t bd_host_bytes = 0, bd_emb_bytes = 0, bd_emb_start = 0;
++    size_t bd_expert_start[NUM_LAYERS]{};
++    std::string bd_path;
++    unsigned long bd_emb_crc = 0;
++    std::vector<unsigned long> bd_crc;
++    bool bd_move = false;
++    bool bd_duplex = false;
++    int bd_swaps = 192;
++    std::vector<uint8_t*> bd_spare;
+     int          uva_cold_min = 2;
+     int          gpu_cold_pct = 75;
+     const uint8_t** d_dec_exp_ptrs = nullptr;
+@@ -405,9 +473,53 @@
+     uint32_t* d_doorbell_exp_seq = nullptr;
+     HybridCpuMoEPool cpu_pool;
+     int adapt_step_ctr = 0;
+-    uint8_t* h_embed_uva    = nullptr; // zero-copy UVA pinned RAM for token_embd on <=16GB GPUs
++    // Forge, Linux only. Read-only, random file-backed embedding pages.
++    // The device only ever sees the current batch, never a host mmap.
++    static constexpr size_t bd_row = HIDDEN_SIZE * sizeof(__nv_bfloat16);
++    int bd_map_fd = -1;
++    uint8_t* bd_map = nullptr;
++    size_t bd_map_size = 0;
++    const uint8_t* bd_emb_in = nullptr;
++    uint8_t* h_embed_uva = nullptr;
++    int64_t* bd_indices = nullptr;
++    uint8_t* bd_draft = nullptr;
++
++    void bd_row_copy(uint8_t* dest, int64_t token) {
++        if (token<0 || (size_t)token >= bd_emb_bytes/bd_row) std::abort();
++        memcpy(dest,bd_emb_in+(size_t)token*bd_row,bd_row);
++    }
++    void bd_stage_embed(const int64_t* ids, int B) {
++        if (!bd_emb_in) return;
++        if (B<1 || B>pf_chunk) std::abort();
++        // There is one CPU writer. The PLE staging event is recorded
++        // after the embedding read of the preceding batch in the same stream.
++        for (int i=0;i<B;++i) bd_row_copy(h_embed_uva+(size_t)i*bd_row,ids[i]);
++    }
+     const __nv_bfloat16* d_embed = nullptr;
+     uint8_t* d_df_slab      = nullptr;
++    std::string bd_draft_path;
++    size_t bd_pred_size=0, bd_succ_size=0;
++    unsigned long bd_pred_crc=0, bd_succ_crc=0;
++    void bd_codebooks(Q4IQFile& df, bool restoring) {
++        const auto& ep=df.entry("sel.pred_cb");
++        const auto& es=df.entry("sel.succ_cb");
++        if (restoring && (ep.nbytes!=bd_pred_size || es.nbytes!=bd_succ_size)) std::abort();
++        bd_pred_size=ep.nbytes;
++        bd_succ_size=es.nbytes;
++        size_t offset=align256(ep.nbytes);
++        CUDA_CHECK(cudaHostAlloc(&h_df_cb_uva,offset+align256(es.nbytes),cudaHostAllocMapped));
++        df.read_tensor_host("sel.pred_cb",h_df_cb_uva);
++        df.read_tensor_host("sel.succ_cb",h_df_cb_uva+offset);
++        auto pred=crc32_z(0,h_df_cb_uva,ep.nbytes);
++        auto succ=crc32_z(0,h_df_cb_uva+offset,es.nbytes);
++        if (restoring && (pred!=bd_pred_crc || succ!=bd_succ_crc)) std::abort();
++        bd_pred_crc=pred;
++        bd_succ_crc=succ;
++        void* p=nullptr;
++        CUDA_CHECK(cudaHostGetDevicePointer(&p,h_df_cb_uva,0));
++        d_df_pred_cb=reinterpret_cast<const __nv_bfloat16*>(p);
++        d_df_succ_cb=reinterpret_cast<const __nv_bfloat16*>(reinterpret_cast<uint8_t*>(p)+offset);
++    }
+     uint8_t* h_df_cb_uva    = nullptr; // zero-copy UVA for pred_cb + succ_cb (0 MiB VRAM!)
+     const __nv_bfloat16 *d_df_pred_cb = nullptr, *d_df_succ_cb = nullptr;
+ 
+@@ -1013,12 +1125,29 @@
+             } else
+ #endif
+             {
+-                CUDA_CHECK(cudaHostAlloc(&h_embed_uva, e.nbytes, cudaHostAllocMapped));
+-                mf.read_tensor_host("embed_tokens", h_embed_uva);
++                if (ple_io!="direct" || e.nbytes%bd_row || pf_chunk<128) std::abort();
++                bd_map_fd=::open(model_path.c_str(),O_RDONLY|O_CLOEXEC);
++                if (bd_map_fd<0) std::abort();
++                const size_t lead=e.offset%4096;
++                bd_map_size=lead+e.nbytes;
++                bd_map=(uint8_t*)mmap(nullptr,bd_map_size,PROT_READ,MAP_PRIVATE,bd_map_fd,e.offset-lead);
++                if (bd_map==MAP_FAILED) std::abort();
++                (void)madvise(bd_map,bd_map_size,MADV_RANDOM);
++                bd_emb_in=bd_map+lead;
++                CUDA_CHECK(cudaHostAlloc(&h_embed_uva,(size_t)pf_chunk*bd_row,cudaHostAllocMapped));
++                CUDA_CHECK(cudaHostAlloc(&bd_draft,8*bd_row,cudaHostAllocDefault));
++                std::vector<int64_t> slots(pf_chunk);
++                for (int i=0;i<pf_chunk;++i) slots[i]=i;
++                CUDA_CHECK(cudaMalloc(&bd_indices,pf_chunk*sizeof(int64_t)));
++                CUDA_CHECK(cudaMemcpy(bd_indices,slots.data(),pf_chunk*sizeof(int64_t),cudaMemcpyHostToDevice));
++                bd_emb_bytes = e.nbytes;
++                bd_emb_start = e.offset;
++                bd_path = model_path;
++                for (int i=0;i<8;++i) bd_row_copy(bd_draft+i*bd_row,DF_MASK_TOKEN_ID);
+                 void* dev_p = nullptr;
+                 CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, h_embed_uva, 0));
+                 d_embed = reinterpret_cast<const __nv_bfloat16*>(dev_p);
+-                printf("  embed_tokens (%.2f GiB) -> zero-copy UVA pinned RAM (saves VRAM!)\n", e.nbytes / 1073741824.0);
++                printf("  embed_tokens (%.2f GiB) -> staged on demand, BF16 unchanged\n", e.nbytes / 1073741824.0);
+             }
+         } else {
+             d_embed = reinterpret_cast<const __nv_bfloat16*>(dev_ptrs["embed_tokens"]);
+@@ -1187,14 +1316,8 @@
+ #else
+             {
+ #endif
+-                size_t cb_tot = align256(ep.nbytes) + align256(es.nbytes);
+-                CUDA_CHECK(cudaHostAlloc(&h_df_cb_uva, cb_tot, cudaHostAllocMapped));
+-                df.read_tensor_host("sel.pred_cb", h_df_cb_uva);
+-                df.read_tensor_host("sel.succ_cb", h_df_cb_uva + align256(ep.nbytes));
+-                void* dev_cb = nullptr;
+-                CUDA_CHECK(cudaHostGetDevicePointer(&dev_cb, h_df_cb_uva, 0));
+-                d_df_pred_cb = reinterpret_cast<const __nv_bfloat16*>(dev_cb);
+-                d_df_succ_cb = reinterpret_cast<const __nv_bfloat16*>(reinterpret_cast<uint8_t*>(dev_cb) + align256(ep.nbytes));
++                bd_draft_path=dflash_path;
++                bd_codebooks(df,false);
+             }
+ 
+             auto df_mat = [&](const std::string& name) -> GMat {
+@@ -1467,12 +1590,48 @@
+             }
+         }
+ 
++        // Reserve host storage for every cold expert and only the requested
++        // number of replaceable GPU slots. Permanent hot experts stay on GPU.
++        // In exchange mode, evicted weights return to the newly vacant host
++        // slot instead, keeping the entire GPU cache adaptive without a mirror.
++        const char* policy = std::getenv("BIGDOG_HOST_EXPERTS");
++        bd_duplex = policy && std::string(policy) == "duplex";
++        bd_move = bd_duplex || (policy && std::string(policy) == "exchange");
++        if (const char* limit = std::getenv("BIGDOG_SWAPS")) {
++            int n = std::atoi(limit);
++            if (n >= 1 && n <= 192) bd_swaps = n;
++        }
++        int mutable_slots = vram_experts;
++        if (policy && *policy && !bd_move) {
++            int val = -1;
++            auto end = policy + std::strlen(policy);
++            auto r = std::from_chars(policy, end, val);
++            if (r.ec != std::errc{} || r.ptr != end || val < 0) {
++                fprintf(stderr, "Invalid BIGDOG_HOST_EXPERTS\n"); std::exit(2);
++            }
++            mutable_slots = std::min(val, vram_experts);
++        }
++        std::vector<bool> cpu_copy(NUM_LAYERS * NUM_EXPERTS, true);
++        size_t host_pool = all_exp_aligned_bytes;
++        int omit = bd_move ? vram_experts : vram_experts - mutable_slots;
++        for (const auto& le : order) {
++            if (omit == 0) break;
++            int idx = le.first * NUM_EXPERTS + le.second;
++            if (in_vram[idx]) {
++                cpu_copy[idx] = false;
++                host_pool -= align256(layers[le.first].blob_bytes);
++                --omit;
++            }
++        }
++        // There is at most one distinct capacity per layer.
++        size_t alloc_host = host_pool + ((bd_move && !bd_duplex) ? NUM_LAYERS * max_bsz_a : 0);
+         double te = now_sec();
+         // Allocate host-mapped UVA/hybrid expert buffer BEFORE the large VRAM expert slab so
+         // Windows WDDM does not starve GART/page-table mappings after VRAM reaches ~98%.
+         if (want_hybrid) {
+             // NUMA-interleaved pinned host allocation for ALL experts (4x higher RAM BW on multi-NUMA EPYC, 0 D2H on eviction!)
+-            if (alloc_numa_interleaved_mapped(&h_exp_all, all_exp_aligned_bytes)) {
++            if (alloc_numa_interleaved_mapped(&h_exp_all, alloc_host, &bd_exp_registered)) {
++                bd_host_bytes = alloc_host;
+                 hybrid_offload = true;
+                 void* dp = nullptr;
+                 CUDA_CHECK(cudaHostGetDevicePointer(&dp, h_exp_all, 0));
+@@ -1511,6 +1670,7 @@
+         for (int l = 0; l < NUM_LAYERS; ++l) {
+             std::string bname = "L" + std::to_string(l) + ".moe.blobs";
+             const auto& e_ent = mf.entry(bname);
++            bd_expert_start[l] = e_ent.offset;
+             if (layer_buf.size() < e_ent.nbytes) layer_buf.resize(e_ent.nbytes);
+             mf.read_tensor_host(bname, layer_buf.data());
+             size_t bsz = layers[l].blob_bytes;
+@@ -1546,8 +1706,11 @@
+                 const uint8_t* src = layer_buf.data() + (size_t)e * bsz;
+                 exp_blob_size[idx] = bsz;
+                 if (hybrid_offload) {
+-                    memcpy(h_exp_all + all_cur, src, bsz);
+-                    h_exp_host_ptrs[idx] = h_exp_all + all_cur;
++                    if (cpu_copy[idx]) {
++                        if (all_cur + bsz_a > host_pool) std::abort();
++                        memcpy(h_exp_all + all_cur, src, bsz);
++                        h_exp_host_ptrs[idx] = h_exp_all + all_cur;
++                    }
+                     if (in_vram[idx]) {
+                         CUDA_CHECK(cudaMemcpy(d_exp_vram + v_cur, src, bsz, cudaMemcpyHostToDevice));
+                         h_ptrs[e] = d_exp_vram + v_cur;
+@@ -1561,7 +1724,7 @@
+                         h_ptrs[e] = d_exp_uva_dev + all_cur;
+                     }
+                     h_ptrs_mirror[l][e] = h_ptrs[e];
+-                    all_cur += bsz_a;
++                    if (cpu_copy[idx]) all_cur += bsz_a;
+                 } else if (in_vram[idx]) {
+                     CUDA_CHECK(cudaMemcpy(d_exp_vram + v_cur, src, bsz, cudaMemcpyHostToDevice));
+                     h_ptrs[e] = d_exp_vram + v_cur;
+@@ -1575,6 +1738,10 @@
+             CUDA_CHECK(cudaMalloc(&layers[l].d_exp_ptrs, NUM_EXPERTS * sizeof(uint8_t*)));
+             CUDA_CHECK(cudaMemcpy(layers[l].d_exp_ptrs, h_ptrs, NUM_EXPERTS * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+         }
++        std::vector<uint8_t>().swap(layer_buf);
++        // The raw trunk is private to this service, and no future decode
++        // uses this file cache. Do not flush global caches or touch a GGUF.
++        (void)posix_fadvise(fileno(mf.fp), 0, 0, POSIX_FADV_DONTNEED);
+         mf.close();
+ 
+         if (hybrid_offload) {
+@@ -1588,8 +1755,12 @@
+             CUDA_CHECK(cudaMemset(d_doorbell_exp_seq, 0, 3 * sizeof(uint32_t)));
+             CUDA_CHECK(cudaMalloc(&d_dec_exp_ptrs,     NUM_EXPERTS * sizeof(uint8_t*)));
+             CUDA_CHECK(cudaMalloc(&d_gpu_cold_ids,     PF_STAGE_CAP * sizeof(int)));
++            if (all_cur != host_pool) std::abort();
++            printf("Big Dog host policy %s, GPU slots %d, active %d, host %.3f GiB\n",
++                   policy ? policy : "full", vram_experts, mutable_slots, alloc_host / 1073741824.0);
+             cap_buckets.clear();
+             for (int s = 0; s < vram_experts; ++s) {
++                if (!bd_move && !cpu_copy[slot_owner[s]]) continue;
+                 size_t cap = slot_cap[s];
+                 bool found = false;
+                 for (auto& b : cap_buckets) {
+@@ -1599,6 +1770,11 @@
+                     CapBucket nb; nb.cap = cap; nb.slots.push_back(s);
+                     cap_buckets.push_back(std::move(nb));
+                 }
++            }
++            if (bd_move && !bd_duplex) {
++                if (cap_buckets.size() > NUM_LAYERS) std::abort();
++                for (size_t i = 0; i < cap_buckets.size(); ++i)
++                    bd_spare.push_back(h_exp_all + host_pool + i * max_bsz_a);
+             }
+             CUDA_CHECK(cudaHostAlloc(&h_doorbell, sizeof(HybridMoEDoorbell), cudaHostAllocMapped));
+             memset(h_doorbell, 0, sizeof(HybridMoEDoorbell));
+@@ -1638,7 +1814,7 @@
+                vram_experts, total_experts, 100.0 * vram_experts / total_experts,
+                vram_exp_bytes / 1073741824.0,
+                hybrid_offload ? "Hybrid-CPU+DMA" : "UVA",
+-               (hybrid_offload ? all_exp_aligned_bytes : uva_exp_bytes) / 1073741824.0,
++               (hybrid_offload ? alloc_host : uva_exp_bytes) / 1073741824.0,
+                loaded_prof ? "yes" : "round-robin",
+                hybrid_offload ? (cpu_pool.use_avx2 ? ", AVX2+AdaptCache" : ", Scalar+AdaptCache") : "",
+                now_sec() - te);
+@@ -2018,7 +2194,8 @@
+ 
+     // Wave 10.5: Zero-Thrash, Async-Overlapped Adaptive Dynamic VRAM Expert Cache Swapper!
+     void maybe_adapt_vram_cache(int max_swaps, float decay, bool from_prefill, bool async_copy = false) {
+-        if (!hybrid_offload || vram_experts <= 0) return;
++        if (!hybrid_offload || vram_experts <= 0 || cap_buckets.empty()) return;
++        if (!from_prefill) max_swaps = std::min(max_swaps, bd_swaps);
+         if (adapt_dma_pending) {
+             CUDA_CHECK(cudaStreamSynchronize(stream_copy));
+             adapt_dma_pending = false;
+@@ -2099,7 +2276,31 @@
+ 
+             size_t bsz = exp_blob_size[c_idx];
+             uint8_t* vptr = d_exp_vram + slot_byte_off[s];
+-            CUDA_CHECK(cudaMemcpyAsync(vptr, h_exp_host_ptrs[c_idx], bsz, cudaMemcpyHostToDevice, cstream));
++            const uint8_t* source = h_exp_host_ptrs[c_idx];
++            if (!source) std::abort();
++            if (bd_duplex) {
++                size_t off = (size_t)(source - h_exp_all);
++                if (h_exp_host_ptrs[h_idx] || align256(exp_blob_size[h_idx]) != need_bsz ||
++                    (off | slot_byte_off[s] | need_bsz) % 16 != 0) std::abort();
++                auto n = need_bsz / sizeof(uint4);
++                bd_exchange_16<<<(n+255)/256,256,0,cstream>>>(reinterpret_cast<uint4*>(vptr),
++                    reinterpret_cast<uint4*>(d_exp_uva_dev + off), n);
++                CUDA_CHECK(cudaGetLastError());
++                h_exp_host_ptrs[h_idx] = source;
++                h_exp_host_ptrs[c_idx] = nullptr;
++            } else if (bd_move) {
++                // Single-stream FIFO: save the outgoing GPU owner before
++                // overwriting it. A spare cannot be reused until its prior
++                // upload has completed on that very same stream.
++                if (h_exp_host_ptrs[h_idx] || align256(exp_blob_size[h_idx]) != need_bsz) std::abort();
++                auto spare = bd_spare[bi];
++                CUDA_CHECK(cudaMemcpyAsync(spare, vptr, exp_blob_size[h_idx], cudaMemcpyDeviceToHost, cstream));
++                h_exp_host_ptrs[h_idx] = spare;
++                bd_spare[bi] = const_cast<uint8_t*>(source);
++                h_exp_host_ptrs[c_idx] = nullptr;
++            }
++            if (!h_exp_host_ptrs[h_idx]) std::abort();
++            if (!bd_duplex) CUDA_CHECK(cudaMemcpyAsync(vptr, source, bsz, cudaMemcpyHostToDevice, cstream));
+ 
+             int hl = h_idx / NUM_EXPERTS, he = h_idx % NUM_EXPERTS;
+             int cl = c_idx / NUM_EXPERTS, ce = c_idx % NUM_EXPERTS;
+@@ -2123,7 +2324,11 @@
+                     CUDA_CHECK(cudaMemcpyAsync(layers[l].d_exp_ptrs, h_ptrs_mirror[l], NUM_EXPERTS * sizeof(uint8_t*), cudaMemcpyHostToDevice, cstream));
+                 }
+             }
+-            if (async_copy) {
++            if (bd_move) {
++                // CPU dispatch after the remap can immediately dereference
++                // the demoted owner's storage, including across requests.
++                CUDA_CHECK(cudaStreamSynchronize(cstream));
++            } else if (async_copy) {
+                 CUDA_CHECK(cudaEventRecord(ev_adapt_dma, cstream));
+                 adapt_dma_pending = true;
+             }
+@@ -2136,14 +2341,169 @@
+         }
+     }
+ 
+-    void reset_state() {
++    bool bd_park() {
++        if (bd_parked) return true;
++        if (!bd_move || !hybrid_offload || !bd_emb_in || !bd_exp_registered
++            || !bd_host_bytes || !bd_emb_bytes) return false;
++        CUDA_CHECK(cudaDeviceSynchronize());
++        adapt_dma_pending = false;
++        // Validate each occupied host slot across suspension. Spare and
++        // padding bytes carry no model data and need no restoration.
++        bd_crc.assign(NUM_LAYERS*NUM_EXPERTS,0);
++        std::atomic<int> next_slot{0};
++        auto checksum=[&]() {
++            for (;;) {
++                int i=next_slot.fetch_add(1,std::memory_order_relaxed);
++                if (i>=NUM_LAYERS*NUM_EXPERTS) break;
++                auto ptr=h_exp_host_ptrs[i];
++                if ((ptr != nullptr) == (exp_vram_slot[i] >= 0)) std::abort();
++                if (ptr) bd_crc[i] = crc32_z(0,ptr,exp_blob_size[i]);
++            }
++        };
++        std::thread a(checksum),b(checksum),c(checksum),d(checksum);
++
++        checksum();a.join();b.join();c.join();d.join();
++        // Graphs describe the current host mappings. Release their CPU-side
++        // storage before the pools they refer to, then recapture on wake.
++        bd_release_graphs();
++        if (h_df_cb_uva) {
++            CUDA_CHECK(cudaFreeHost(h_df_cb_uva));
++            h_df_cb_uva=nullptr;
++            d_df_pred_cb=d_df_succ_cb=nullptr;
++        }
++        CUDA_CHECK(cudaHostUnregister(h_exp_all));
++        if (madvise(h_exp_all,bd_host_bytes,MADV_DONTNEED)) std::abort();
++        (void)madvise(bd_map,bd_map_size,MADV_DONTNEED);
++        (void)posix_fadvise(bd_map_fd,bd_emb_start,bd_emb_bytes,POSIX_FADV_DONTNEED);
++        // Never retain other conversations at the cost of the idle budget.
++        prefix_cache.destroy();
++        // All prefetch work has joined at the end of the request.
++        // Scratch pages carry no model state. Reallocate at the next read.
++        free(ple_direct.arena);
++        ple_direct.arena=nullptr;
++        ple_direct.arena_blocks=0;
++        std::vector<uint8_t>().swap(ple_prefetch_stage);
++        malloc_trim(0);
++        bd_parked = true;
++        return true;
++    }
++
++    // Reload only the actual owners of the cold slots. The file is the
++    // read-only input model. No scratch file, chat-state file or swap image.
++    void bd_wake() {
++        if (!bd_parked) return;
++        int fd = ::open(bd_path.c_str(),O_RDONLY|O_CLOEXEC|O_DIRECT);
++        if (fd < 0) std::abort();
++        struct Job { size_t offset,len; uint8_t* dst; int expert; };
++        std::vector<Job> jobs;
++        size_t largest = 0;
++        constexpr size_t chunk=1u<<20;
++
++        largest = chunk;
++        for (int i=0;i<NUM_LAYERS*NUM_EXPERTS;++i) {
++            if (!h_exp_host_ptrs[i]) continue;
++            size_t off=bd_expert_start[i/NUM_EXPERTS]+(i%NUM_EXPERTS)*exp_blob_size[i];
++            jobs.push_back({off,exp_blob_size[i],const_cast<uint8_t*>(h_exp_host_ptrs[i]),i});
++            largest=std::max(largest,(size_t)exp_blob_size[i]);
++        }
++        std::atomic<size_t> next_job{0};
++        auto refill=[&]() {
++            void *mem=nullptr;
++            if (posix_memalign(&mem,4096,largest+8192)) std::abort();
++            for (;;) {
++                size_t no=next_job.fetch_add(1,std::memory_order_relaxed);
++                if (no>=jobs.size()) break;
++                const auto& j=jobs[no];
++                size_t extra=j.offset%4096, count=(j.len+extra+4095)&~size_t(4095);
++                ssize_t n;
++                do { n=pread(fd,mem,count,(off_t)(j.offset-extra)); } while (n<0 && errno==EINTR);
++                if (n<(ssize_t)(j.len+extra)) std::abort();
++                memcpy(j.dst,static_cast<uint8_t*>(mem)+extra,j.len);
++                if (j.expert<0) continue;
++                const auto& lw=layers[j.expert/NUM_EXPERTS];
++                if (gtype_supports_moe_stile(lw.gu_type)) {
++                    repack_moe_matrix_to_stile_host(lw.gu_type,j.dst,MOE_INTER,HIDDEN_SIZE);
++                    repack_moe_matrix_to_stile_host(lw.gu_type,j.dst+lw.up_off,MOE_INTER,HIDDEN_SIZE);
++                }
++                if (gtype_supports_moe_stile(lw.dn_type))
++                    repack_moe_matrix_to_stile_host(lw.dn_type,j.dst+lw.dn_off,HIDDEN_SIZE,MOE_INTER);
++                if (crc32_z(0,j.dst,j.len)!=bd_crc[j.expert]) std::abort();
++            }
++            free(mem);
++        };
++        std::thread a(refill),b(refill),c(refill),d(refill),e(refill);
++        refill();a.join();b.join();c.join();d.join();e.join();
++        ::close(fd);
++
++        auto remap=[](void* base,size_t size,const void* expected) {
++            CUDA_CHECK(cudaHostRegister(base,size,cudaHostRegisterPortable|cudaHostRegisterMapped));
++            void* mapped=nullptr;
++            CUDA_CHECK(cudaHostGetDevicePointer(&mapped,base,0));
++            // Captured graphs refer to this exact address. A change must be
++            // handled by the supervisor with a fresh process, never by guessing.
++            if (mapped!=expected) std::abort();
++        };
++        remap(h_exp_all,bd_host_bytes,d_exp_uva_dev);
++
++        if (!bd_draft_path.empty()) {
++            Q4IQFile df;
++            df.open(bd_draft_path);
++            bd_codebooks(df,true);
++            df.close();
++        }
++        prefix_cache.init(prefix_cache_slots,has_dflash);
++        reset_state();
++        capture_graphs();
++        bd_parked=false;
++    }
++
++    void bd_kv_copy(int idx, bool save) {
++        if (idx < 0 || idx >= (int)prefix_cache.slots.size()) return;
++        auto& s = prefix_cache.slots[idx];
++        int n = s.pos;
++        // Short alternating sessions only. Longer checkpoints remain cheap
++        // and device-dependent. No copies across model or precision changes.
++        if (kv_mode!=1 || n<1024 || n>8192 || (n&63) || n>max_seq) return;
++        if (!save && !s.bd_valid) return;
++        size_t groups = (size_t)n/4;
++        size_t k_bytes=(size_t)n*512, sc_bytes=(size_t)n*16*sizeof(half);
++        size_t total = NUM_QSA_LAYERS*(2*k_bytes + 2*sc_bytes + groups*(128+sizeof(float)));
++        if (save && s.bd_bytes < total) {
++            if (s.bd_kv) CUDA_CHECK(cudaFreeHost(s.bd_kv));
++            s.bd_kv = nullptr; s.bd_bytes=0;
++            if (cudaHostAlloc(&s.bd_kv,total,cudaHostAllocDefault)!=cudaSuccess) {
++                cudaGetLastError();
++                return;
++            }
++            s.bd_bytes=total;
++        }
++        if (!s.bd_kv || s.bd_bytes<total) std::abort();
++        size_t offset=0;
++        auto move = [&](void* gpu, size_t bytes) {
++            if (offset+bytes>total) std::abort();
++            auto cpu=s.bd_kv+offset;
++            if (save) CUDA_CHECK(cudaMemcpyAsync(cpu,gpu,bytes,cudaMemcpyDeviceToHost,stream));
++            else CUDA_CHECK(cudaMemcpyAsync(gpu,cpu,bytes,cudaMemcpyHostToDevice,stream));
++            offset+=bytes;
++        };
++        for (int q=0;q<NUM_QSA_LAYERS;++q) {
++            move(d_k_cache[q],k_bytes);move(d_v_cache[q],k_bytes);
++            move(d_k_scales[q],sc_bytes);move(d_v_scales[q],sc_bytes);
++            move(d_idx_k_grp[q],groups*128);move(d_idx_k_sc[q],groups*sizeof(float));
++        }
++        if (offset!=total) std::abort();
++        if (save) s.bd_valid=true;
++    }
++
++    void reset_state(bool retain_independent=false) {
+         if (adapt_dma_pending) {
+             CUDA_CHECK(cudaStreamSynchronize(stream_copy));
+             adapt_dma_pending = false;
+         }
+         cur_pos = 0;
+         df_ctx_len = 0;
+-        prefix_cache.invalidate_all();  // PR #8/#6: cold reset drops all checkpoints
++        if (retain_independent) prefix_cache.invalidate_dependent();
++        else prefix_cache.invalidate_all();
+         int64_t eos2[2] = {PLE_EOS_ID, PLE_EOS_ID};
+         CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
+         h_ple_prev_cpu[0] = h_ple_prev_cpu[1] = PLE_EOS_ID;
+@@ -2181,6 +2541,7 @@
+         }
+         // An unrecorded CUDA event is already complete, including on the first fill.
+         CUDA_CHECK(cudaEventSynchronize(ple_stage_ev));
++        bd_stage_embed(ids,B);
+         ple_resolve_rows(ids, B, h_ple_prev_cpu, hts, h_ple_mult.data(), h_ple_offs.data(),
+                          h_ple_vsz.data(), ple_row_scratch.data());
+         std::string err;
+@@ -2288,7 +2649,7 @@
+         const TreeSpecIQ* ts = (use_tree_spec && is_verify && B <= 8) ? d_tree_spec : nullptr;
+ 
+         // 1. Embed + widen to 4 streams [B, 8192]
+-        k_embed_widen_iq<<<dim3(B, 8), 256, 0, stream>>>(d_tok_ids, d_embed, d_hyper);
++        k_embed_widen_iq<<<dim3(B, 8), 256, 0, stream>>>(bd_emb_in?bd_indices:d_tok_ids, d_embed, d_hyper);
+         // Initial grouped RMSNorm for Layer 0 attn HC
+         k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, layers[0].ahc_norm, d_normed, need_dense_q8 ? d_q8_8192 : nullptr);
+ 
+@@ -2731,7 +3092,11 @@
+                         for (int ci = c0; ci < c1; ) {
+                             int e_start = cold_list[ci];
+                             int run = 1;
+-                            while (ci + run < c1 && cold_list[ci + run] == e_start + run) run++;
++                            auto p0 = h_exp_host_ptrs[l * NUM_EXPERTS + e_start];
++                            if (!p0) std::abort();
++                            while (ci + run < c1 && cold_list[ci + run] == e_start + run &&
++                                   h_exp_host_ptrs[l * NUM_EXPERTS + e_start + run] == p0 + (size_t)run * bsz_a)
++                                run++;
+                             size_t copy_bytes = (size_t)(run - 1) * bsz_a + bsz;
+                             CUDA_CHECK(cudaMemcpyAsync(
+                                 d_pf_stage[buf] + (size_t)slot * bsz_a,
+@@ -3014,7 +3379,11 @@
+     }
+ 
+     void dflash2_draft_body(const int* ctx_len_ptr, int ctx_len_imm) {
+-        k_df_embed_block_iq<<<dim3(8, 8), 256, 0, stream>>>(d_df_anchor, d_embed, d_df_x);
++        if (bd_emb_in) {
++            CUDA_CHECK(cudaMemcpyAsync(d_df_x,bd_draft,8*bd_row,cudaMemcpyHostToDevice,stream));
++        } else {
++            k_df_embed_block_iq<<<dim3(8, 8), 256, 0, stream>>>(d_df_anchor, d_embed, d_df_x);
++        }
+         k_df_plain_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_x, df_layers[0].in_norm, d_df_xn, nullptr);
+ 
+         for (int l = 0; l < DF_NUM_LAYERS; ++l) {
+@@ -3095,7 +3464,7 @@
+     // ========================================================================
+     // Capture CUDA Graphs for Zero-Overhead T=1/8/16/32/64 and DFlash2!
+     // ========================================================================
+-    void capture_graphs() {
++    void bd_release_graphs() {
+         auto clr = [](cudaGraphExec_t& g) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } };
+         clr(graph_t1_dense);         clr(graph_t1_sparse);
+         clr(graph_t2_dense);         clr(graph_t2_sparse);
+@@ -3115,6 +3484,11 @@
+         clr(graph_df_verify_dense);  clr(graph_df_verify_sparse);
+         for (int i = 0; i < 8; ++i) { clr(graph_commit[i]); clr(graph_commit_tree[i]); }
+ 
++        graphs_captured = false;
++    }
++
++    void capture_graphs() {
++        bd_release_graphs();
+         auto cap = [&](auto fn) -> cudaGraphExec_t {
+             cudaGraph_t g = nullptr;
+             cudaGraphExec_t ex = nullptr;
+@@ -3249,10 +3623,16 @@
+             // Mirror restored d_ple_prev on CPU for --ple-io direct mode
+             h_ple_prev_cpu[0] = (start_pos >= 2) ? ids[start_pos - 2] : PLE_EOS_ID;
+             h_ple_prev_cpu[1] = (start_pos >= 1) ? ids[start_pos - 1] : PLE_EOS_ID;
+-            prefix_cache.invalidate_after(start_pos);
++            bd_kv_copy(slot_idx,false);
++            // A different restored lineage invalidates all GPU-only slots
++            // except the one that actually supplied the current state.
++            for (int i=0;i<(int)prefix_cache.slots.size();++i) {
++                auto& s=prefix_cache.slots[i];
++                if (i!=slot_idx && !s.bd_valid) { s.pos=0; s.prefix_ids.clear(); }
++            }
+             pf_last_reused = (uint64_t)start_pos;
+         } else {
+-            reset_state();
++            reset_state(true);
+         }
+         if (ple_debug) {
+             ple_pf = {};
+@@ -3264,13 +3644,32 @@
+         if (hybrid_offload) {
+             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
+         }
+-        // PR #8/#6: checkpoint at the last boundary this loop reaches anyway, so chunk boundaries stay
+-        // identical with cache on/off and on resume; DFlash window is anchored to it for independence from N.
+-        int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
++        // One final 64-aligned checkpoint. Leave at least one real prompt
++        // token for logits. On a hit only the unmatched tail must be decoded.
++        // Use the identical chunk calculation for PLE prefetch and consumption.
++        const int unit = N >= 1024 ? 64 : pf_chunk;
++        int ckpt_target = prefix_cache.enabled ? (((N - 1) / unit) * unit) : 0;
++        auto bd_batch = [this,N,ckpt_target](int p) {
++            int end = (p < ckpt_target) ? ckpt_target : N;
++            return std::min(pf_chunk, end - p);
++        };
+         int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
+         std::future<std::string> next_ple;
+-        for (int p = start_pos; p < N; p += pf_chunk) {
+-            int B = std::min(pf_chunk, N - p);
++        for (int p = start_pos; p < N; ) {
++#if defined(SIGUSR1)
++            // A request may disappear long before the first response token.
++            // Join all reads and synchronize after a completed chunk, never
++            // in the middle of a graph or an overlapping expert exchange.
++            if (q4_cancel_pending()) {
++                if (next_ple.valid() && !next_ple.get().empty()) std::abort();
++                CUDA_CHECK(cudaDeviceSynchronize());
++                reset_state();
++                CUDA_CHECK(cudaDeviceSynchronize());
++                throw BdInterrupted{};
++            }
++#endif
++            int B = bd_batch(p);
++            if (B <= 0 || p + B > N) std::abort();
+             PoolGuard _pg_tail(cpu_pool, hybrid_offload && B <= 8);
+             bool is_last = (p + B == N);
+             bool sparse  = (p + B > 2051);
+@@ -3288,8 +3687,9 @@
+                     std::exit(1);
+                 }
+                 CUDA_CHECK(cudaEventSynchronize(ple_stage_ev));
++                bd_stage_embed(ids.data()+p,B);
+                 memcpy(h_ple_stage, ple_prefetch_stage.data(), (size_t)B * PLE_NUM_HEADS * ple_row_bytes);
+-            } else if (ple_direct_mode && ple_prefetch && B >= 512 && p == 0 && B == N) {
++            } else if (!bd_emb_in && ple_direct_mode && ple_prefetch && B >= 512 && p == 0 && B == N) {
+                 // Single-chunk prefill: overlap the whole direct staging with embed/L0.
+                 single_ple = std::async(std::launch::async, [this, toks = ids.data(), B] {
+                     ple_stage_batch(toks, B, nullptr);
+@@ -3301,7 +3701,7 @@
+                 if (ple_debug) ple_sync_io_ms += ple_pf.io_ms - before;
+             }
+             // Launch the next chunk rows (overlapping with this chunk forward).
+-            const int nb = std::min(pf_chunk, N - (p + B));
++            const int nb = bd_batch(p + B);
+             if (ple_prefetch && nb > 64) {
+                 ple_prefetch_stage.resize((size_t)nb * PLE_NUM_HEADS * ple_row_bytes);
+                 std::array<int64_t, 2> prev{ids[p + B - 2], ids[p + B - 1]};
+@@ -3331,7 +3731,9 @@
+                 prefix_cache.save_checkpoint(
+                     cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
+                     d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+-            }
++                bd_kv_copy(prefix_cache.bd_last_saved,true);
++            }
++            p += B;
+         }
+         pf_last_prefilled = (uint64_t)(N - start_pos);
+         int64_t next_tok = 0;
+@@ -3586,6 +3988,7 @@
+                 CUDA_CHECK(cudaGraphLaunch(g, stream));
+                 ple_stage_done();
+             } else if (has_dflash) {
++                if (bd_emb_in) bd_row_copy(bd_draft,anchor);
+                 CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, &anchor, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+                 CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
+                 if (df_conf_thresh > 0.0f) {
+@@ -4160,6 +4563,18 @@
+             if (!line.empty() && line.back() == '\r') line.pop_back();
+             if (line.empty()) continue;
+             if (line == "QUIT") break;
++            if (line == "PARK") {
++                printf("%s\n", eng.bd_park() ? "PARKED" : "REFUSED");
++                fflush(stdout); continue;
++            }
++            if (line == "WAKE") {
++                eng.bd_wake(); printf("AWAKE\n"); fflush(stdout); continue;
++            }
++            if (line == "COLD") {
++                eng.prefix_cache.invalidate_all();
++                printf("CLEARED\n"); fflush(stdout);
++                continue;
++            }
+             std::istringstream iss(line);
+             std::string cmd, req_mode, req_stops_str, req_ids_str;
+             int req_max_new = 512;
+@@ -4193,6 +4608,7 @@
+                 fflush(stdout);
+                 continue;
+             }
++            eng.bd_wake();
+             auto req_prompt = parse_i64_csv(req_ids_str);
+             if (req_prompt.empty()) {
+                 printf("ERR empty_prompt\n");
+@@ -4213,12 +4629,24 @@
+ #if defined(SIGUSR1)
+             g_q4_cancel_req = 0;  // clear any late SIGUSR1 from the previous request
+ #endif
++#if defined(SIGUSR1)
++            try {
++#endif
+             if (req_mode == "nospec" || !eng.has_dflash) {
+                 out = eng.generate_nospec(req_prompt, req_max_new, req_stops, pf_s, dec_s, true);
+             } else {
+                 bool use_pl = (req_mode == "hybrid");
+                 out = eng.generate_spec(req_prompt, req_max_new, req_stops, use_pl, pf_s, dec_s, avg_acc, true);
+             }
++#if defined(SIGUSR1)
++            } catch (const BdInterrupted&) {
++                // Only read by the cancellation drain. A caller that did
++                // not request cancellation rejects zero-token accounting.
++                printf("DONE 0 0 0 0 0 0\n");
++                fflush(stdout);
++                continue;
++            }
++#endif
+             if (eng.prefix_cache.enabled) {
+                 fprintf(stderr, "[prefix-cache] reused=%llu prefilled=%llu\n",
+                         (unsigned long long)eng.pf_last_reused, (unsigned long long)eng.pf_last_prefilled);
+@@ -4228,7 +4656,10 @@
+             // PR #8/#6: on a cache hit only the unreused suffix is freshly prefilled.
+             double pf_tps = (pf_s > 0.0) ? ((double)eng.pf_last_prefilled / pf_s) : 0.0;
+             double dec_tps = (out.size() > 1 && dec_s > 0.0) ? ((double)(out.size() - 1) / dec_s) : 0.0;
+-            printf("DONE %zu %.1f %.1f %.3f\n", out.size(), pf_tps, dec_tps, avg_acc);
++            printf("DONE %zu %.1f %.1f %.3f %llu %llu\n",
++                   out.size(), pf_tps, dec_tps, avg_acc,
++                   (unsigned long long)eng.pf_last_reused,
++                   (unsigned long long)eng.pf_last_prefilled);
+             fflush(stdout);
+         }
+         return 0;
+--- a/csrc/prefix_cache.cuh
++++ b/csrc/prefix_cache.cuh
+@@ -57,6 +57,11 @@
+         std::vector<int64_t> prefix_ids;
+         uint8_t* h_blob = nullptr;
+         size_t blob_bytes = 0;
++        // Waystone, Dec 22. Optional self-contained K/V, scales and QSA
++        // indices for this same exact token prefix, bounded to 8192 tokens.
++        uint8_t* bd_kv = nullptr;
++        size_t bd_bytes = 0;
++        bool bd_valid = false;
+         bool has_df = false;
+ 
+         // Offsets inside h_blob
+@@ -69,11 +74,26 @@
+         size_t off_df_v      = 0;
+     };
+ 
+-    // Invariant: every valid slot's prefix_ids is a prefix of the tokens
+-    // currently resident in KV. A miss/reset invalidates all slots, a hit
+-    // invalidates slots deeper than the restored pos, and only prefill
+-    // saves new slots -- so matching compares slot.prefix_ids to the new
+-    // ids alone, with no separate live-token tracking.
++    // Recurrent-only checkpoints are valid only along the current device KV
++    // lineage. Independent checkpoints also own a full copy of their prefix.
++    int bd_last_saved = -1;
++    void drop_external() {
++        for (auto& s : slots) {
++            if (s.bd_kv) {
++                CUDA_CHECK(cudaFreeHost(s.bd_kv));
++                s.bd_kv = nullptr;
++            }
++            s.bd_bytes = 0;
++            s.bd_valid = false;
++        }
++    }
++    void invalidate_dependent() {
++        for (auto& s : slots) if (!s.bd_valid) {
++            s.pos=0;
++            s.prefix_ids.clear();
++        }
++    }
++
+     std::vector<Slot> slots;
+     uint64_t clock_tick = 0;
+     bool enabled = false;
+@@ -119,6 +139,7 @@
+     }
+ 
+     void destroy() {
++        drop_external();
+         for (auto& s : slots) {
+             if (s.h_blob) {
+                 cudaError_t rc = cudaFreeHost(s.h_blob);
+@@ -134,6 +155,7 @@
+ 
+     void invalidate_all() {
+         for (auto& s : slots) {
++            s.bd_valid = false;
+             s.pos = 0;
+             s.prefix_ids.clear();
+         }
+@@ -170,10 +192,11 @@
+         return best_idx;
+     }
+ 
+-    int choose_victim_slot(int pos) const {
++    int choose_victim_slot(int pos, const int64_t* ids) const {
+         // Reuse existing slot at exact same pos if present
+         for (int i = 0; i < (int)slots.size(); ++i) {
+-            if (slots[i].pos == pos) return i;
++            if (slots[i].pos == pos && (int)slots[i].prefix_ids.size()==pos &&
++                !std::memcmp(slots[i].prefix_ids.data(),ids,(size_t)pos*sizeof(int64_t))) return i;
+         }
+         // Otherwise pick an empty slot first
+         for (int i = 0; i < (int)slots.size(); ++i) {
+@@ -205,7 +228,9 @@
+         cudaStream_t stream
+     ) {
+         if (!enabled || pos <= 0 || (pos & 63) != 0) return;
+-        int idx = choose_victim_slot(pos);
++        int idx = choose_victim_slot(pos,tokens_ptr);
++        bd_last_saved = idx;
++        slots[idx].bd_valid = false;
+         Slot& s = slots[idx];
+         s.pos = pos;
+         s.stamp = ++clock_tick;
