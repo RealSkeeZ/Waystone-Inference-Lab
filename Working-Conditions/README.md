@@ -28,4 +28,15 @@ What this doesn't show: whether other models act the same way, or longer lists. 
 2. `llama-server -m LFM2.5-1.2B-Instruct-Q4_K_M.gguf -c 32768 -np 4 -ngl 99 --port 18977 --jinja`
 3. `python3 test.py`
 
-Every answer from our run is in `results.json`. We used llama.cpp build 13597 on an RTX 4070. If you get something different, open an issue.
+Every answer from our run is in `results.json`. We used llama.cpp build 13597. If you get something different, open an issue.
+
+**Correction, December 28, 2026:** this page first said the run above used an RTX 4070. It actually ran on the processor. We ran the same test again on the RTX 4070, and the result held:
+
+| How each line looks | Processor | RTX 4070 |
+|---|---|---|
+| Number first | 25 of 85 | 26 of 85 |
+| Label, number first | 43 of 85 | 43 of 85 |
+| Number last | 65 of 85 | 65 of 85 |
+| Number last and labeled | 71 of 85 | 73 of 85 |
+
+The graphics card answers are in `results-gpu.json`.
