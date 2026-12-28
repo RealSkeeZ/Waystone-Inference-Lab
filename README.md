@@ -8,6 +8,8 @@ No product to sell. No paywall. Just experiments, practical notes, mistakes, and
 
 - [Big Dog on an RTX 4070](Big-Dog-375/README.md): 375.23 tok/s fastest qualifying decode step in a successful offline task on a 12 GB RTX 4070 with 32 GB of system RAM. Includes the patched runner build, launch settings, fixture, grader, and all ten receipts.
 
+- [He had terrible working conditions](Working-Conditions/README.md): a tiny 1.2B model went from 25 to 71 right answers out of 85 with no retraining, just by changing how a folder list was written. Includes the test, the made-up lists, and every answer.
+
 - [Operation Infinity Gauntlet](Operation-Infinity-Gauntlet/README.md): tuning a compressed Qwen4-35B-A3B model on a 12 GB RTX 4070 with 32 GB system RAM. Matched short-turn decode measurements increased from approximately 58–59 to 97–98 tokens/second.
 
 The results describe one machine and a bounded set of workloads, not a guarantee for other computers or a general intelligence benchmark. Contributions and independent replications are welcome. Please include your hardware, exact model and runtime versions, command line, workload, and limitations.
