@@ -25,8 +25,9 @@ Watch: [Third Shift AI on YouTube](https://www.youtube.com/@ThirdShift_AI) · [X
 - [Big Dog on an RTX 4070](Big-Dog-375/README.md): the 375.2 tok/s run, full receipts.
 - [Operation Infinity Gauntlet](Operation-Infinity-Gauntlet/README.md): day-one tuning ladder, 58-59 to 97-98 tok/s.
 - [He had terrible working conditions](Working-Conditions/README.md): a tiny 1.2B model went from 25 to 71 right answers out of 85 with no retraining, just by changing how a folder list was written. Includes the test, the made-up lists, and every answer.
+- [Blood small tools](https://github.com/Juanch0panza/blood-small-tools): three small command line tools written in Blood, each with a Python twin for honest comparison. A log shrinker that cuts a 20,000-line error log to about 235 lines, a notebook search, and more. Experimental, made with Blood 0.0.26.
 
-More landing as receipts are cleaned for public release: agent onboarding studies, harness-condition findings, and small native tools built by the crew.
+More landing as receipts are cleaned for public release: agent onboarding studies and harness-condition findings.
 
 ## Credit
 
